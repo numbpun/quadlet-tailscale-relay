@@ -26,7 +26,12 @@ function describe(r) {
   if (r.kind === "mp4") return r.size ? `MP4, ${(r.size / 1e6).toFixed(0)} MB` : "MP4";
   const d = r.live ? "live" : `${Math.round(r.duration / 60)} min`;
   const res = r.variant && r.variant.resolution ? `, ${r.variant.resolution}` : "";
-  return `HLS${r.captured ? " captured in the page" : ""}, ${d}${res}${r.fmp4 ? ", fMP4" : ""}`;
+  const tr = r.tracks === "a" ? "audio only"
+    : r.pair !== undefined ? `video + audio from #${r.pair + 1}`
+    : r.audio_url ? "video + separate audio"
+    : r.tracks === "v" ? "video only (no sound)"
+    : r.tracks === "av" ? "video + audio" : "tracks unknown";
+  return `#${r.index + 1} HLS${r.captured ? " captured in the page" : ""}, ${d}${res}, ${tr}`;
 }
 
 // Pause and mute the page video so it does not play together with the TV.
@@ -34,13 +39,15 @@ function quietPage() {
   for (const v of document.querySelectorAll("video, audio")) { try { v.pause(); v.muted = true; } catch (e) {} }
 }
 
-async function send(c) {
+async function send(c, audio) {
   say("Sending to the TV. The relay checks the video first...");
   $("send").disabled = true;
   try {
-    const res = await api("/api/play", { ...forRelay(c), title: tab.title || "Send to TV" });
+    const body = { ...forRelay(c), title: tab.title || "Send to TV" };
+    if (audio) body.audio = forRelay(audio);
+    const res = await api("/api/play", body);
     let note = "Playing on the TV.";
-    if (res.probe && res.probe.separate_audio) note += " Note: this stream has separate audio, so the TV can have no sound.";
+    if (!audio && res.probe && res.probe.tracks === "v" && !res.probe.audio_url) note += " This stream has no sound track.";
     say(note, "ok");
     chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: quietPage }).catch(() => {});
   } catch (e) {
@@ -62,8 +69,8 @@ function render(results) {
     u.textContent = r.url.length > 90 ? r.url.slice(0, 90) + "..." : r.url;
     const b = document.createElement("button");
     b.textContent = "Send this";
-    b.disabled = !!r.error;
-    b.addEventListener("click", () => send(candidates[r.index]));
+    b.disabled = !!r.error || r.tracks === "a";
+    b.addEventListener("click", () => send(candidates[r.index], r.pair !== undefined ? candidates[r.pair] : null));
     li.append(meta, u, b);
     ol.append(li);
   }
@@ -76,9 +83,9 @@ async function sendBest() {
     candidates = await loadCandidates();  // fresh headers from the request log
     const { results } = await api("/api/probe", { candidates: candidates.map(forRelay) });
     render(results);
-    const best = results.find((r) => !r.error);
+    const best = results.find((r) => !r.error && r.tracks !== "a");
     if (!best) { say("No stream can play. Open 'More streams' for the reasons.", "err"); $("more").open = true; return; }
-    await send(candidates[best.index]);
+    await send(candidates[best.index], best.pair !== undefined ? candidates[best.pair] : null);
   } catch (e) {
     say(e.message, "err");
   } finally {

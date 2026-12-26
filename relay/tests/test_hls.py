@@ -102,3 +102,26 @@ def test_missing_target_duration_is_added():
     reg = Reg()
     out = hls.rewrite_media("#EXTM3U\n#EXTINF:4.2,\na.ts\n#EXTINF:6.5,\nb.ts\n#EXT-X-ENDLIST\n", "https://c.example.com/i.m3u8", reg)
     assert out.splitlines()[:2] == ["#EXTM3U", "#EXT-X-TARGETDURATION:7"]
+
+
+def test_merged_playlist_groups_audio_by_start_time():
+    video = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"v/init.mp4\"\n" + "".join(
+        f"#EXTINF:4.0,\nv/{i}.html\n" for i in range(3)) + "#EXT-X-ENDLIST\n"
+    audio = "#EXTM3U\n#EXT-X-MAP:URI=\"a/init.mp4\"\n" + "".join(
+        f"#EXTINF:{d},\na/{i}.html\n" for i, d in enumerate([3.0, 3.0, 3.0, 3.0])) + "#EXT-X-ENDLIST\n"
+    reg = Reg()
+    out = hls.rewrite_merged(video, "https://v.example.com/p.m3u8", audio, "https://a.example.com/p.m3u8", reg)
+    msegs = [r for r in reg.refs if r.kind == "mseg"]
+    # audio starts 0,3,6,9 -> video [0,4): 0,3  [4,8): 6  [8,end): 9
+    assert [[a.url.rsplit("/", 1)[1] for a in m.audio] for m in msegs] == [["0.html", "1.html"], ["2.html"], ["3.html"]]
+    assert reg.refs[msegs[0].map_id].url == "https://v.example.com/v/init.mp4"
+    assert reg.refs[msegs[0].audio_map].url == "https://a.example.com/a/init.mp4"
+    assert out.count("mseg/") == 3 and "EXT-X-MAP" not in out and out.endswith("#EXT-X-ENDLIST\n")
+
+
+def test_audio_rendition_prefers_default():
+    master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="es",URI="es.m3u8"\n'
+              '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="en",DEFAULT=YES,URI="en.m3u8"\n'
+              '#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="aud"\nv.m3u8\n')
+    assert hls.audio_rendition(master, "https://x.example.com/m.m3u8", "aud") == "https://x.example.com/en.m3u8"
+    assert hls.audio_rendition(master, "https://x.example.com/m.m3u8", None) is None

@@ -379,3 +379,106 @@ async def test_probe_accepts_large_captured_playlists(media):
         assert len((await r.json())["results"]) == 3
     finally:
         await client.close(); await src.close()
+
+
+# ---------- separate video and audio playlists (sound was missing on the TV)
+
+def captured(media, name, origin):
+    """Playlist text as the page hook captures it: absolute, disguised chunk URLs."""
+    text = (media / name / "media.m3u8").read_text()
+    text = text.replace('URI="init.mp4"', f'URI="{origin}/file/{name}/init.mp4"')
+    return "\n".join(f"{origin}/file/{name}/{l}" if l.endswith(".m4s") else l for l in text.splitlines()) + "\n"
+
+
+async def tracks_of(client, path):
+    import subprocess as sp
+    body = await (await client.get(path)).read()
+    out = sp.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", "-i", "pipe:0"],
+                 input=body, capture_output=True, check=True).stdout.decode()
+    return sorted(set(out.split()))
+
+
+@run
+async def test_probe_pairs_video_with_audio_and_ranks_it_first(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="https://w.invalid/enc?x=1"\n'
+                  '#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="a"\nhttps://w.invalid/enc?x=2\n')
+        cands = [
+            {"url": "c1", "playlist": master, "headers": HDRS},
+            {"url": "c2", "playlist": captured(media, "sa", origin), "headers": HDRS},
+            {"url": "c3", "playlist": captured(media, "sv", origin), "headers": HDRS},
+        ]
+        res = (await (await client.post("/api/probe", headers=AUTH, json={"candidates": cands})).json())["results"]
+        by = {r["index"]: r for r in res}
+        assert by[1]["tracks"] == "a" and by[2]["tracks"] == "v"
+        assert by[2]["pair"] == 1
+        assert res[0]["index"] == 2  # video (with its audio pair) first, not the audio or the master
+        assert res[-1]["index"] == 0 and "master" in res[-1]["error"]
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_play_merges_captured_video_and_audio(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        r = await client.post("/api/play", headers=AUTH, json={
+            "playlist": captured(media, "sv", origin), "headers": HDRS,
+            "audio": {"playlist": captured(media, "sa", origin), "headers": HDRS}})
+        assert r.status == 200, await r.text()  # ffprobe check needs video AND audio
+        pl = await (await client.get(tv_path(tv))).text()
+        segs = [l for l in pl.splitlines() if l.startswith("mseg/")]
+        assert len(segs) == 3
+        base = tv_path(tv).rsplit("/", 1)[0]
+        for sgm in segs:
+            assert await tracks_of(client, f"{base}/{sgm}") == ["audio", "video"]
+        st = await (await client.get("/api/status", headers=AUTH)).json()
+        assert st["session"]["audio"].startswith("separate")
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_url_master_with_audio_group_is_merged(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",DEFAULT=YES,URI="/file/sa/media.m3u8"\n'
+                  '#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO="aud"\n/file/sv/media.m3u8\n')
+        (media / "sep_master.m3u8").write_text(master)
+        r = await client.post("/api/play", headers=AUTH, json={"url": origin + "/file/sep_master.m3u8", "headers": HDRS})
+        assert r.status == 200, await r.text()
+        assert (await r.json())["probe"]["audio_url"].endswith("/file/sa/media.m3u8")
+        base = tv_path(tv).rsplit("/", 1)[0]
+        assert await tracks_of(client, f"{base}/mseg/2.ts") == ["audio", "video"]
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_merged_chunks_join_into_one_clean_synced_stream(media, tmp_path):
+    import json
+    import subprocess as sp
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        r = await client.post("/api/play", headers=AUTH, json={
+            "playlist": captured(media, "sv", origin), "headers": HDRS,
+            "audio": {"playlist": captured(media, "sa", origin), "headers": HDRS}})
+        assert r.status == 200, await r.text()
+        pl = await (await client.get(tv_path(tv))).text()
+        base = tv_path(tv).rsplit("/", 1)[0]
+        joined = b""
+        for sgm in [l for l in pl.splitlines() if l.startswith("mseg/")]:
+            joined += await (await client.get(f"{base}/{sgm}")).read()
+        f = tmp_path / "all.ts"
+        f.write_bytes(joined)
+        dec = sp.run(["ffmpeg", "-v", "error", "-i", str(f), "-f", "null", "-"], capture_output=True, text=True)
+        assert dec.returncode == 0 and dec.stderr.strip() == "", dec.stderr
+        info = json.loads(sp.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time,duration",
+                                  "-of", "json", str(f)], capture_output=True, text=True, check=True).stdout)
+        st = {s["codec_type"]: s for s in info["streams"]}
+        assert abs(float(st["video"]["start_time"]) - float(st["audio"]["start_time"])) < 0.1
+        assert abs(float(st["video"]["duration"]) - float(st["audio"]["duration"])) < 0.3
+        assert 11 <= float(st["video"]["duration"]) <= 13
+    finally:
+        await client.close(); await src.close()

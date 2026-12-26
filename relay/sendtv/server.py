@@ -144,6 +144,9 @@ class Session:
     maps: dict = field(default_factory=dict)
     text: Optional[str] = None  # playlist captured in the page (already decrypted by the site)
     base: str = ""  # base URL for relative URIs in a captured playlist
+    audio_source: str = ""  # separate audio playlist URL (master with an AUDIO group)
+    audio_text: Optional[str] = None  # separate audio playlist captured in the page
+    audio_base: str = ""
 
     def register(self, ref: hls.Ref) -> int:
         if ref not in self.index:
@@ -159,6 +162,44 @@ class Session:
 
 def _looks_mp4(url: str, ctype: str) -> bool:
     return ctype.startswith("video/") or bool(re.search(r"\.(mp4|m4v|mov)(\?|$)", url, re.I))
+
+
+FFPROBE = "ffprobe"
+
+
+async def probe_bytes(data: bytes) -> set[str]:
+    """Codec types (video, audio) that ffprobe finds in a chunk of media."""
+    proc = await asyncio.create_subprocess_exec(
+        FFPROBE, "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", "-i", "pipe:0",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(data), timeout=20)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return set()
+    return {t.strip() for t in out.decode(errors="replace").split() if t.strip() in ("video", "audio")}
+
+
+async def detect_tracks(up: Upstream, text: str, base: str, headers: dict[str, str]) -> Optional[str]:
+    """'av', 'v' or 'a' from the first segment; None when unknown (for example encrypted)."""
+    try:
+        _, segs, _ = hls.parse_media(text, base)
+    except hls.Unsupported:
+        return None
+    if not segs:
+        return None
+    first = segs[0]
+    try:
+        data = b""
+        if first.map:
+            data, _ = await up.get_bytes(first.map[0], headers, SEGMENT_LIMIT, first.map[1])
+        seg, _ = await up.get_bytes(first.url, headers, SEGMENT_LIMIT, first.byterange)
+        data += seg if first.map else hls.strip_fake_header(seg)
+    except (UpstreamError, BlockedAddress):
+        return None
+    found = await probe_bytes(data)
+    return ("a" if "video" not in found else "av" if "audio" in found else "v") if found else None
 
 
 async def classify(up: Upstream, url: str, headers: dict[str, str]) -> dict:
@@ -201,7 +242,9 @@ async def classify(up: Upstream, url: str, headers: dict[str, str]) -> dict:
                 return res
             v = hls.best_variant(variants)
             res["variant"] = {"url": v.url, "bandwidth": v.bandwidth, "resolution": v.resolution}
-            res["separate_audio"] = bool(v.audio_group) and f'GROUP-ID="{v.audio_group}"' in text and "URI=" in text
+            audio_url = hls.audio_rendition(text, final, v.audio_group)
+            if audio_url:
+                res["audio_url"] = audio_url
             raw, media_url = await up.get_bytes(v.url, headers, PLAYLIST_LIMIT)
             text = raw.decode("utf-8", "replace")
         info = hls.media_info(text)
@@ -210,6 +253,7 @@ async def classify(up: Upstream, url: str, headers: dict[str, str]) -> dict:
             duration=info.duration,
             live=not info.ended,
             fmp4=info.fmp4,
+            tracks=await detect_tracks(up, text, media_url, headers),
             score=(10**6 if not info.ended else info.duration) + (1 if "variant" in res else 0),
         )
         return res
@@ -283,6 +327,7 @@ async def classify_text(up: Upstream, text: str, bases: list[str], headers: dict
         base = await pick_base(up, text, bases, headers)
         res.update(
             kind="hls", base=base, duration=info.duration, live=not info.ended, fmp4=info.fmp4,
+            tracks=await detect_tracks(up, text, base, headers),
             score=(10**6 if not info.ended else info.duration),
         )
     except BlockedAddress as e:
@@ -310,6 +355,66 @@ async def remux_fmp4(ffmpeg: str, init: bytes, seg: bytes) -> bytes:
     if proc.returncode != 0 or not out:
         raise UpstreamError(f"remux failed: {err.decode(errors='replace')[-200:]}", 500)
     return out
+
+
+async def merge_av(ffmpeg: str, video: bytes, audio: bytes) -> bytes:
+    """Mux one video chunk and its audio chunks into one MPEG-TS chunk (no re-encode)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="sendtv-") as d:
+        vpath, apath = os.path.join(d, "v.bin"), os.path.join(d, "a.bin")
+        with open(vpath, "wb") as f:
+            f.write(video)
+        with open(apath, "wb") as f:
+            f.write(audio)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-i", vpath, "-i", apath,
+            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise UpstreamError("audio and video merge timed out", 500)
+    if proc.returncode != 0 or not out:
+        raise UpstreamError(f"audio and video merge failed: {err.decode(errors='replace')[-200:]}", 500)
+    return out
+
+
+def rank(results: list[dict]) -> None:
+    """Pair video-only streams with audio-only streams of the same length, then score.
+
+    Order: video with audio > video only > unknown > audio only > errors.
+    """
+    audio = [r for r in results if not r.get("error") and r.get("kind") == "hls" and r.get("tracks") == "a"]
+    for r in results:
+        if r.get("error") or r.get("kind") is None:
+            r["score"] = -1
+            continue
+        if r.get("kind") == "hls" and r.get("tracks") == "v" and not r.get("audio_url") and audio:
+            dur = r.get("duration") or 0
+            best = min(audio, key=lambda a: abs((a.get("duration") or 0) - dur))
+            if abs((best.get("duration") or 0) - dur) <= max(2.0, 0.02 * dur):
+                r["pair"] = best["index"]
+        if r.get("kind") == "hls":
+            base = r.get("duration") or 0
+        else:
+            base = (r.get("size") or 0) / 250_000
+        if r.get("live"):
+            base = 1e5
+        tracks = r.get("tracks")
+        if r.get("kind") == "mp4" or tracks == "av" or "pair" in r or r.get("audio_url"):
+            bonus = 3e6
+        elif tracks == "v":
+            bonus = 2e6
+        elif tracks is None:
+            bonus = 1e6
+        else:  # audio only
+            bonus = 0
+        r["score"] = bonus + base
+    results.sort(key=lambda r: r["score"], reverse=True)
 
 
 class Relay:
@@ -397,9 +502,20 @@ class Relay:
             r["index"] = i
             return r
 
-        results = await asyncio.gather(*(one(i, c) for i, c in enumerate(cands[:30])))
-        results.sort(key=lambda r: r["score"], reverse=True)
+        results = list(await asyncio.gather(*(one(i, c) for i, c in enumerate(cands[:30]))))
+        rank(results)
         return web.json_response({"results": results})
+
+    async def _rewrite(self, s: Session) -> str:
+        text, base = await self._playlist_text(s)
+        if s.audio_text is not None or s.audio_source:
+            if s.audio_text is not None:
+                atext, abase = s.audio_text, s.audio_base
+            else:
+                raw, abase = await self.up.get_bytes(s.audio_source, s.headers, PLAYLIST_LIMIT)
+                atext = raw.decode("utf-8", "replace")
+            return hls.rewrite_merged(text, base, atext, abase, s.register)
+        return hls.rewrite_media(text, base, s.register)
 
     async def _playlist_text(self, s: Session) -> tuple[str, str]:
         if s.text is not None:
@@ -407,7 +523,7 @@ class Relay:
         raw, final = await self.up.get_bytes(s.source, s.headers, PLAYLIST_LIMIT)
         return raw.decode("utf-8", "replace"), final
 
-    async def _validate(self, sid: str) -> Optional[str]:
+    async def _validate(self, sid: str, need_audio: bool = False) -> Optional[str]:
         """Read the relay output with ffprobe, as the TV will. None means playable."""
         url = f"{self.cfg.self_base}/s/{sid}/index.m3u8"
         proc = await asyncio.create_subprocess_exec(
@@ -420,8 +536,11 @@ class Relay:
         except asyncio.TimeoutError:
             proc.kill()
             return "checking the video took too long"
-        if "video" in out.decode(errors="replace"):
+        found = out.decode(errors="replace")
+        if "video" in found and (not need_audio or "audio" in found):
             return None
+        if "video" in found:
+            return "the relay merged video and audio, but the result has no audio track"
         detail = err.decode(errors="replace").strip().splitlines()[-1:] or ["no video stream found"]
         return ("the relay cannot read the video segments. The site possibly encrypts the segments "
                 f"with its own method ({detail[0][-160:]})")
@@ -442,16 +561,27 @@ class Relay:
                 sess = Session(sid, headers, "hls", "", title, info, text=c["playlist"], base=info.get("base", ""))
             else:
                 sess = Session(sid, headers, "hls", info["media_url"], title, info)
+            if info.get("audio_url"):
+                sess.audio_source = info["audio_url"]
+            audio = self._candidate(body.get("audio")) if isinstance(body.get("audio"), dict) else None
+            if audio is not None and not sess.audio_source:
+                if "playlist" in audio:
+                    try:
+                        sess.audio_text = audio["playlist"]
+                        sess.audio_base = await pick_base(self.up, audio["playlist"], audio["bases"], headers)
+                    except UpstreamError as e:
+                        return web.json_response({"error": f"audio playlist: {e}", "probe": info}, status=422)
+                else:
+                    sess.audio_source = audio["url"]
             try:  # fail now, not on the TV, for unsupported playlists
-                text, base = await self._playlist_text(sess)
-                hls.rewrite_media(text, base, sess.register)
+                await self._rewrite(sess)
             except hls.Unsupported as e:
                 return web.json_response({"error": str(e), "probe": info}, status=422)
             except UpstreamError as e:
                 return web.json_response({"error": str(e), "probe": info}, status=502)
             if self.cfg.validate:
                 self.pending = sess
-                problem = await self._validate(sid)
+                problem = await self._validate(sid, need_audio=bool(sess.audio_text is not None or sess.audio_source))
                 self.pending = None
                 if problem:
                     return web.json_response({"error": problem, "probe": info}, status=422)
@@ -486,7 +616,7 @@ class Relay:
         if self.session:
             s = self.session
             out["session"] = {"title": s.title, "kind": s.kind, "duration": s.info.get("duration"),
-                              "separate_audio": s.info.get("separate_audio", False)}
+                              "audio": "separate (merged by the relay)" if (s.audio_text is not None or s.audio_source) else "in the video stream"}
         try:
             out["tv"] = await self.renderer.status()
         except Exception as e:
@@ -504,8 +634,7 @@ class Relay:
     async def media_playlist(self, request: web.Request) -> web.Response:
         s = self._session(request)
         try:
-            text, base = await self._playlist_text(s)
-            text = hls.rewrite_media(text, base, s.register)
+            text = await self._rewrite(s)
         except UpstreamError as e:
             raise web.HTTPBadGateway(text=str(e))
         return web.Response(text=text, content_type=HLS_MIME)
@@ -526,6 +655,34 @@ class Relay:
         seg = await self._get(ref, s, SEGMENT_LIMIT)
         try:
             data = await remux_fmp4(self.cfg.ffmpeg, s.maps[ref.map_id], seg)
+        except UpstreamError as e:
+            log.warning("%s", e)
+            raise web.HTTPInternalServerError(text=str(e))
+        return web.Response(body=data, content_type="video/mp2t")
+
+    async def media_mseg(self, request: web.Request) -> web.Response:
+        s = self._session(request)
+        ref = s.ref(int(request.match_info["n"]), "mseg")
+
+        async def init(mid):
+            if mid is None:
+                return b""
+            if mid not in s.maps:
+                s.maps[mid] = await self._get(s.refs[mid], s, SEGMENT_LIMIT)
+            return s.maps[mid]
+
+        vinit, ainit, vseg, *aparts = await asyncio.gather(
+            init(ref.map_id), init(ref.audio_map), self._get(ref, s, SEGMENT_LIMIT),
+            *(self._get(a, s, SEGMENT_LIMIT) for a in ref.audio),
+        )
+        video = vinit + (vseg if ref.map_id is not None else hls.strip_fake_header(vseg))
+        try:
+            if aparts:
+                data = await merge_av(self.cfg.ffmpeg, video, ainit + b"".join(aparts))
+            elif ref.map_id is not None:
+                data = await remux_fmp4(self.cfg.ffmpeg, vinit, vseg)
+            else:
+                data = video
         except UpstreamError as e:
             log.warning("%s", e)
             raise web.HTTPInternalServerError(text=str(e))
@@ -589,6 +746,7 @@ class Relay:
         app.router.add_get("/s/{sid}/index.m3u8", self.media_playlist)
         app.router.add_get(r"/s/{sid}/seg/{n:\d+}.ts", self.media_seg)
         app.router.add_get(r"/s/{sid}/fseg/{n:\d+}.ts", self.media_fseg)
+        app.router.add_get(r"/s/{sid}/mseg/{n:\d+}.ts", self.media_mseg)
         app.router.add_get(r"/s/{sid}/key/{n:\d+}.bin", self.media_key)
         app.router.add_get("/s/{sid}/video.mp4", self.media_mp4)
         return app

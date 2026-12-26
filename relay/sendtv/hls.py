@@ -98,11 +98,13 @@ def media_info(text: str) -> MediaInfo:
 class Ref:
     """One upstream resource that the TV will ask the relay for."""
 
-    kind: str  # "seg" (TS passthrough), "fseg" (fMP4 to TS), "key", "map"
+    kind: str  # "seg" (TS passthrough), "fseg" (fMP4 to TS), "mseg" (video+audio to TS), "key", "map"
     url: str
     byterange: Optional[tuple[int, int]] = None  # (length, offset)
-    map_id: Optional[int] = None  # for "fseg": id of its init segment
+    map_id: Optional[int] = None  # for "fseg"/"mseg": id of the video init segment
     encrypted: bool = False
+    audio: tuple = ()  # for "mseg": audio Refs (kind "aseg") that start in this video segment
+    audio_map: Optional[int] = None  # for "mseg": id of the audio init segment
 
 
 class Unsupported(ValueError):
@@ -116,7 +118,7 @@ def _byterange(spec: str, last_end: dict[str, int], url: str) -> tuple[int, int]
     return int(length), offset
 
 
-PATHS = {"seg": "seg/{}.ts", "fseg": "fseg/{}.ts", "key": "key/{}.bin"}
+PATHS = {"seg": "seg/{}.ts", "fseg": "fseg/{}.ts", "mseg": "mseg/{}.ts", "key": "key/{}.bin"}
 
 
 def rewrite_media(text: str, base: str, register: Callable[[Ref], int]) -> str:
@@ -196,3 +198,106 @@ def strip_fake_header(data: bytes) -> bytes:
         if data[i] == 0x47 and data[i + 188] == 0x47 and data[i + 376] == 0x47:
             return data[i:]
     return data
+
+
+@dataclass
+class Seg:
+    url: str
+    duration: float
+    byterange: Optional[tuple[int, int]]
+    map: Optional[tuple[str, Optional[tuple[int, int]]]]  # (url, byterange) of the init segment
+
+
+_HEADER_TAGS = ("#EXT-X-VERSION", "#EXT-X-MEDIA-SEQUENCE", "#EXT-X-PLAYLIST-TYPE", "#EXT-X-INDEPENDENT-SEGMENTS")
+
+
+def parse_media(text: str, base: str) -> tuple[list[str], list[Seg], bool]:
+    """Parse a media playlist into (header tags, segments, ended). No encryption allowed."""
+    headers: list[str] = []
+    segs: list[Seg] = []
+    cur_map = None
+    pending_range: Optional[str] = None
+    last_end: dict[str, int] = {}
+    dur = 0.0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-MAP:"):
+            attrs = parse_attrs(line[11:])
+            url = urljoin(base, attrs["URI"])
+            cur_map = (url, _byterange(attrs["BYTERANGE"], {}, url) if "BYTERANGE" in attrs else None)
+        elif line.startswith("#EXT-X-KEY:"):
+            if parse_attrs(line[11:]).get("METHOD", "NONE") != "NONE":
+                raise Unsupported("encrypted HLS with separate audio is not supported")
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            pending_range = line[17:]
+        elif line.startswith("#EXTINF:"):
+            try:
+                dur = float(line[8:].split(",", 1)[0])
+            except ValueError:
+                dur = 0.0
+        elif line.startswith("#"):
+            if not segs and line.startswith(_HEADER_TAGS):
+                headers.append(line)
+        else:
+            url = urljoin(base, line)
+            br = _byterange(pending_range, last_end, url) if pending_range else None
+            pending_range = None
+            segs.append(Seg(url, dur, br, cur_map))
+            dur = 0.0
+    return headers, segs, "#EXT-X-ENDLIST" in text
+
+
+def rewrite_merged(
+    vtext: str, vbase: str, atext: str, abase: str, register: Callable[[Ref], int]
+) -> str:
+    """One TS playlist from a video playlist and a separate audio playlist.
+
+    Each output segment is one video segment plus the audio segments whose start
+    time falls inside it. The relay muxes them with ffmpeg (-copyts keeps the
+    original timestamps, so the TV syncs audio and video by PTS).
+    """
+    vh, vsegs, vended = parse_media(vtext, vbase)
+    _, asegs, aended = parse_media(atext, abase)
+    if not (vended and aended):
+        raise Unsupported("live streams with separate audio are not supported")
+    if not vsegs or not asegs:
+        raise Unsupported("video or audio playlist has no segments")
+    a_start, t = [], 0.0
+    for a in asegs:
+        a_start.append(t)
+        t += a.duration
+    out = ["#EXTM3U", *vh, f"#EXT-X-TARGETDURATION:{math.ceil(max(s.duration for s in vsegs))}"]
+    t, j = 0.0, 0
+    for i, v in enumerate(vsegs):
+        end = t + v.duration if i < len(vsegs) - 1 else math.inf
+        group = []
+        while j < len(asegs) and a_start[j] < end - 1e-6:
+            group.append(asegs[j])
+            j += 1
+        vmap = register(Ref("map", v.map[0], v.map[1])) if v.map else None
+        amap = None
+        if group and group[0].map:
+            amap = register(Ref("map", group[0].map[0], group[0].map[1]))
+        ref = Ref("mseg", v.url, v.byterange, map_id=vmap,
+                  audio=tuple(Ref("aseg", a.url, a.byterange) for a in group), audio_map=amap)
+        out.append(f"#EXTINF:{v.duration:.6f},")
+        out.append(PATHS["mseg"].format(register(ref)))
+        t += v.duration
+    out.append("#EXT-X-ENDLIST")
+    return "\n".join(out) + "\n"
+
+
+def audio_rendition(master: str, base: str, group: Optional[str]) -> Optional[str]:
+    """URL of the audio playlist for a variant's AUDIO group (DEFAULT=YES first)."""
+    if not group:
+        return None
+    found = []
+    for raw in master.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-MEDIA:"):
+            a = parse_attrs(line[13:])
+            if a.get("TYPE") == "AUDIO" and a.get("GROUP-ID") == group and a.get("URI"):
+                found.append((a.get("DEFAULT") != "YES", urljoin(base, a["URI"])))
+    return min(found)[1] if found else None

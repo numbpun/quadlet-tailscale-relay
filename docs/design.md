@@ -91,6 +91,16 @@ The fix uses one fact: every HLS player must parse the plain playlist text at th
 - Before the TV gets the stream, the relay runs `ffprobe` on its own output. If the segments
   use the site's own encryption, the popup shows a clear error and the TV is not changed.
 
+Separate video and audio (found on the same site, 2026-12-26): the site uses fMP4 with
+separate video and audio playlists. The TV DLNA player plays one stream, so the TV had no
+sound. Now the relay finds the tracks of each playlist (ffprobe on the first segment),
+pairs a video-only playlist with the audio-only playlist of the same length, and ranks
+video + audio first. For each video segment it fetches the audio segments that start in that
+time range and muxes them with ffmpeg (`-copyts`, no re-encode) into one TS segment.
+A master playlist URL with an `#EXT-X-MEDIA TYPE=AUDIO` group uses the same merge.
+Verified on the TV with Apple's bipbop advanced fMP4 stream. Start-up takes about 20 s
+at 1080p, because the relay merges each chunk when the TV asks for it.
+
 Not solved yet: segments with custom encryption. The planned fallback is to capture the
 decrypted media from `SourceBuffer.appendBuffer` in the tab. That needs the tab to stay open.
 
@@ -131,5 +141,3 @@ decrypted media from `SourceBuffer.appendBuffer` in the tab. That needs the tab 
 - The extension on real sites: Brave Shields, players in iframes, and the stream ranking.
 - A fixed LAN address for the Halo and the TV (DHCP reservation). The relay config uses both.
 - Sprint 3: Proton free plan manual WireGuard configs.
-- HLS variants with separate audio renditions (`#EXT-X-MEDIA TYPE=AUDIO`): the POC plays
-  only the video variant. Check how often real sites use them.

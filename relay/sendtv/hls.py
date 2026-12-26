@@ -1,6 +1,7 @@
 """HLS playlist parsing and rewriting. Pure functions, no network."""
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -174,6 +175,11 @@ def rewrite_media(text: str, base: str, register: Callable[[Ref], int]) -> str:
         else:
             ref = Ref("seg", url, br, encrypted=encrypted)
         out.append(PATHS[ref.kind].format(register(ref)))
+    if not any(l.startswith("#EXT-X-TARGETDURATION") for l in out):
+        # Required by the HLS spec; ffmpeg refuses playlists without it.
+        longest = max((float(l[8:].split(",", 1)[0] or 0) for l in out if l.startswith("#EXTINF:")), default=10.0)
+        at = 1 if out and out[0].startswith("#EXTM3U") else 0
+        out.insert(at, f"#EXT-X-TARGETDURATION:{math.ceil(longest)}")
     return "\n".join(out) + "\n"
 
 

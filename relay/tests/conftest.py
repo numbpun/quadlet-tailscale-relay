@@ -37,4 +37,11 @@ def media(tmp_path_factory):
     _ff("-i", str(src), "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
         "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
         "-hls_segment_filename", str(d / "fm" / "f%d.m4s"), str(d / "fm" / "media.m3u8"))
+    (d / "enc").mkdir()
+    key = os.urandom(16)
+    (d / "enc" / "k.key").write_bytes(key)
+    (d / "enc" / "k.info").write_text(f"KEYURI\n{d / 'enc' / 'k.key'}\n")
+    _ff("-i", str(src), "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+        "-hls_key_info_file", str(d / "enc" / "k.info"),
+        "-hls_segment_filename", str(d / "enc" / "e%d.ts"), str(d / "enc" / "media.m3u8"))
     return d

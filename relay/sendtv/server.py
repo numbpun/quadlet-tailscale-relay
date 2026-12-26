@@ -41,6 +41,9 @@ class Config:
     tv_control_url: str = ""
     allow_private: bool = False  # tests only
     ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
+    self_base: str = "http://127.0.0.1:8765"  # how the relay reaches itself for checks
+    validate: bool = True  # run ffprobe on the relay output before the TV gets it
 
 
 def clean_headers(raw: dict) -> dict[str, str]:
@@ -137,6 +140,8 @@ class Session:
     refs: list = field(default_factory=list)
     index: dict = field(default_factory=dict)
     maps: dict = field(default_factory=dict)
+    text: Optional[str] = None  # playlist captured in the page (already decrypted by the site)
+    base: str = ""  # base URL for relative URIs in a captured playlist
 
     def register(self, ref: hls.Ref) -> int:
         if ref not in self.index:
@@ -216,6 +221,78 @@ async def classify(up: Upstream, url: str, headers: dict[str, str]) -> dict:
     return res
 
 
+def data_uri_bytes(uri: str) -> bytes:
+    import base64
+    from urllib.parse import unquote_to_bytes
+
+    head, _, data = uri.partition(",")
+    if head.endswith(";base64"):
+        return base64.b64decode(data)[:KEY_LIMIT]
+    return unquote_to_bytes(data)[:KEY_LIMIT]
+
+
+def _first_uri(text: str) -> Optional[str]:
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-MAP:"):
+            return hls.parse_attrs(line[11:]).get("URI")
+        if line and not line.startswith("#"):
+            return line
+    return None
+
+
+async def pick_base(up: Upstream, text: str, bases: list[str], headers: dict[str, str]) -> str:
+    """Find the base URL for relative URIs: the one where the first segment exists."""
+    first = _first_uri(text)
+    if first is None:
+        raise UpstreamError("the playlist has no segments", 422)
+    if re.match(r"https?://", first, re.I):
+        return ""
+    for b in bases:
+        url = urljoin(b, first)
+        try:
+            resp = await up.open(url, headers, extra={"Range": "bytes=0-0"})
+            resp.release()
+            return b
+        except (UpstreamError, BlockedAddress):
+            continue
+    raise UpstreamError("the playlist has relative segment paths and no known base URL works", 422)
+
+
+async def classify_text(up: Upstream, text: str, bases: list[str], headers: dict[str, str]) -> dict:
+    """Classify a playlist that the extension captured as text in the page."""
+    res: dict = {"url": None, "kind": None, "score": -1, "captured": True}
+    try:
+        if not hls.is_playlist(text):
+            res["error"] = "captured text is not an HLS playlist"
+            return res
+        if hls.is_master(text):
+            variants = hls.parse_master(text, bases[0] if bases else "")
+            usable = [v for v in variants if re.match(r"https?://", v.url, re.I)]
+            if not usable:
+                res["error"] = "only a master playlist was captured. Press play so the player loads the video playlist"
+                return res
+            r = await classify(up, hls.best_variant(usable).url, headers)
+            if r.get("error"):
+                r["error"] = ("only a master playlist was captured, and its video playlist cannot be read "
+                              f"({r['error']}). Press play so the player loads the video playlist")
+            return r
+        info = hls.media_info(text)
+        base = await pick_base(up, text, bases, headers)
+        res.update(
+            kind="hls", base=base, duration=info.duration, live=not info.ended, fmp4=info.fmp4,
+            score=(10**6 if not info.ended else info.duration),
+        )
+    except BlockedAddress as e:
+        res["error"] = f"blocked: {e}"
+    except UpstreamError as e:
+        res["error"] = str(e)
+    except Exception as e:
+        log.exception("captured playlist probe failed")
+        res["error"] = f"probe failed: {e.__class__.__name__}"
+    return res
+
+
 async def remux_fmp4(ffmpeg: str, init: bytes, seg: bytes) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts",
@@ -239,6 +316,7 @@ class Relay:
         self.renderer = renderer
         self.up: Optional[Upstream] = None
         self.session: Optional[Session] = None
+        self.pending: Optional[Session] = None  # being checked; the TV still plays self.session
         self._lan_http: Optional[aiohttp.ClientSession] = None
 
     # ---------- lifecycle
@@ -272,48 +350,108 @@ class Relay:
             raise web.HTTPBadRequest(text="JSON object needed")
         return body
 
+    def _candidate(self, c: dict) -> Optional[dict]:
+        """Normalize one candidate: a stream URL, or a playlist captured as text."""
+        if not isinstance(c, dict):
+            return None
+        out = {"headers": clean_headers(c.get("headers")), "url": c.get("url") if isinstance(c.get("url"), str) else None}
+        text = c.get("playlist")
+        if isinstance(text, str):
+            if len(text) > PLAYLIST_LIMIT:
+                return None
+            bases = c.get("bases") if isinstance(c.get("bases"), list) else []
+            out["playlist"] = text
+            out["bases"] = [b for b in bases if isinstance(b, str) and re.match(r"https?://", b)][:10]
+        elif out["url"] is None:
+            return None
+        return out
+
+    async def _classify(self, c: dict) -> dict:
+        if "playlist" in c:
+            r = await classify_text(self.up, c["playlist"], c["bases"], c["headers"])
+            if c["url"] and not r.get("url"):
+                r["url"] = c["url"]
+            return r
+        return await classify(self.up, c["url"], c["headers"])
+
     async def api_probe(self, request: web.Request) -> web.Response:
         body = await self._json(request)
         cands = body.get("candidates") or []
         if not isinstance(cands, list):
             raise web.HTTPBadRequest(text="candidates must be a list")
-        cands = [c for c in cands if isinstance(c, dict) and isinstance(c.get("url"), str)][:20]
 
-        async def one(c):
+        async def one(i, c):
+            c = self._candidate(c)
+            if c is None:
+                return {"index": i, "url": None, "kind": None, "score": -1, "error": "bad candidate"}
             try:
-                return await asyncio.wait_for(
-                    classify(self.up, c["url"], clean_headers(c.get("headers"))), timeout=15
-                )
+                r = await asyncio.wait_for(self._classify(c), timeout=20)
             except asyncio.TimeoutError:
-                return {"url": c["url"], "kind": None, "score": -1, "error": "probe timed out"}
+                r = {"url": c["url"], "kind": None, "score": -1, "error": "probe timed out"}
+            r["index"] = i
+            return r
 
-        results = await asyncio.gather(*(one(c) for c in cands))
+        results = await asyncio.gather(*(one(i, c) for i, c in enumerate(cands[:30])))
         results.sort(key=lambda r: r["score"], reverse=True)
         return web.json_response({"results": results})
 
+    async def _playlist_text(self, s: Session) -> tuple[str, str]:
+        if s.text is not None:
+            return s.text, s.base
+        raw, final = await self.up.get_bytes(s.source, s.headers, PLAYLIST_LIMIT)
+        return raw.decode("utf-8", "replace"), final
+
+    async def _validate(self, sid: str) -> Optional[str]:
+        """Read the relay output with ffprobe, as the TV will. None means playable."""
+        url = f"{self.cfg.self_base}/s/{sid}/index.m3u8"
+        proc = await asyncio.create_subprocess_exec(
+            self.cfg.ffprobe, "-v", "error", "-rw_timeout", "15000000",
+            "-show_entries", "stream=codec_type", "-of", "csv=p=0", url,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return "checking the video took too long"
+        if "video" in out.decode(errors="replace"):
+            return None
+        detail = err.decode(errors="replace").strip().splitlines()[-1:] or ["no video stream found"]
+        return ("the relay cannot read the video segments. The site possibly encrypts the segments "
+                f"with its own method ({detail[0][-160:]})")
+
     async def api_play(self, request: web.Request) -> web.Response:
         body = await self._json(request)
-        url = body.get("url")
-        if not isinstance(url, str):
-            raise web.HTTPBadRequest(text="url needed")
-        headers = clean_headers(body.get("headers"))
+        c = self._candidate(body)
+        if c is None:
+            raise web.HTTPBadRequest(text="url or playlist needed")
+        headers = c["headers"]
         title = str(body.get("title") or "Send to TV")[:200]
-        info = await classify(self.up, url, headers)
+        info = await self._classify(c)
         if info.get("error") or info["kind"] is None:
             return web.json_response({"error": info.get("error", "unknown source"), "probe": info}, status=422)
         sid = secrets.token_urlsafe(16)
         if info["kind"] == "hls":
-            sess = Session(sid, headers, "hls", info["media_url"], title, info)
+            if info.get("captured"):
+                sess = Session(sid, headers, "hls", "", title, info, text=c["playlist"], base=info.get("base", ""))
+            else:
+                sess = Session(sid, headers, "hls", info["media_url"], title, info)
             try:  # fail now, not on the TV, for unsupported playlists
-                raw, final = await self.up.get_bytes(sess.source, headers, PLAYLIST_LIMIT)
-                hls.rewrite_media(raw.decode("utf-8", "replace"), final, sess.register)
+                text, base = await self._playlist_text(sess)
+                hls.rewrite_media(text, base, sess.register)
             except hls.Unsupported as e:
                 return web.json_response({"error": str(e), "probe": info}, status=422)
             except UpstreamError as e:
                 return web.json_response({"error": str(e), "probe": info}, status=502)
+            if self.cfg.validate:
+                self.pending = sess
+                problem = await self._validate(sid)
+                self.pending = None
+                if problem:
+                    return web.json_response({"error": problem, "probe": info}, status=422)
             tv_url, mime = f"{self.cfg.public_base}/s/{sid}/index.m3u8", HLS_MIME
         else:
-            sess = Session(sid, headers, "mp4", url, title, info)
+            sess = Session(sid, headers, "mp4", c["url"], title, info)
             tv_url, mime = f"{self.cfg.public_base}/s/{sid}/video.mp4", "video/mp4"
         self.session = sess
         try:
@@ -321,7 +459,7 @@ class Relay:
         except Exception as e:
             log.warning("TV play failed: %s", e)
             return web.json_response({"error": f"TV did not accept the video: {e}", "probe": info}, status=502)
-        log.info("playing %s (%s) as session %s", info["kind"], urlsplit(url).hostname, sid[:6])
+        log.info("playing %s%s as session %s", info["kind"], " (captured)" if info.get("captured") else "", sid[:6])
         return web.json_response({"ok": True, "probe": info})
 
     async def _tv(self, action: str) -> web.Response:
@@ -351,16 +489,17 @@ class Relay:
 
     # ---------- media for the TV
     def _session(self, request: web.Request) -> Session:
-        s = self.session
-        if s is None or not hmac.compare_digest(s.id, request.match_info["sid"]):
-            raise web.HTTPNotFound()
-        return s
+        sid = request.match_info["sid"]
+        for s in (self.session, self.pending):
+            if s is not None and hmac.compare_digest(s.id, sid):
+                return s
+        raise web.HTTPNotFound()
 
     async def media_playlist(self, request: web.Request) -> web.Response:
         s = self._session(request)
         try:
-            raw, final = await self.up.get_bytes(s.source, s.headers, PLAYLIST_LIMIT)
-            text = hls.rewrite_media(raw.decode("utf-8", "replace"), final, s.register)
+            text, base = await self._playlist_text(s)
+            text = hls.rewrite_media(text, base, s.register)
         except UpstreamError as e:
             raise web.HTTPBadGateway(text=str(e))
         return web.Response(text=text, content_type=HLS_MIME)
@@ -389,7 +528,11 @@ class Relay:
     async def media_key(self, request: web.Request) -> web.Response:
         s = self._session(request)
         ref = s.ref(int(request.match_info["n"]), "key")
-        return web.Response(body=await self._get(ref, s, KEY_LIMIT), content_type="application/octet-stream")
+        if ref.url.startswith("data:"):  # key given inline in the playlist
+            body = data_uri_bytes(ref.url)
+        else:
+            body = await self._get(ref, s, KEY_LIMIT)
+        return web.Response(body=body, content_type="application/octet-stream")
 
     async def _get(self, ref: hls.Ref, s: Session, limit: int) -> bytes:
         try:
@@ -452,13 +595,14 @@ def main() -> None:
         token = f.read().strip()
     if len(token) < 24:
         raise SystemExit("token must be at least 24 characters")
+    port = int(os.environ.get("RELAY_PORT", "8765"))
     cfg = Config(
         token=token,
         public_base=os.environ["RELAY_PUBLIC_BASE"].rstrip("/"),
         tv_control_url=os.environ["TV_CONTROL_URL"],
+        self_base=f"http://127.0.0.1:{port}",
     )
-    web.run_app(Relay(cfg).app(), host="0.0.0.0", port=int(os.environ.get("RELAY_PORT", "8765")),
-                access_log=None)
+    web.run_app(Relay(cfg).app(), host="0.0.0.0", port=port, access_log=None)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ async def setup(media, allow_private=True):
     relay = Relay(Config(token=TOKEN, public_base="http://relay.test", allow_private=allow_private), renderer=tv)
     client = TestClient(TestServer(relay.app()))
     await client.start_server()
+    relay.cfg.self_base = f"http://127.0.0.1:{client.port}"  # for the ffprobe check
     origin = f"http://127.0.0.1:{src.port}"
     return src, client, tv, origin, seen
 
@@ -241,5 +242,125 @@ async def test_redirect_to_home_address_is_blocked(media, monkeypatch):
         r = await client.post("/api/play", headers=AUTH, json={"url": origin + "/open/redirect.m3u8"})
         body = await r.json()
         assert r.status == 422 and "blocked" in body["error"] and "127.0.0.1" in body["error"]
+    finally:
+        await client.close(); await src.close()
+
+
+# ---------- playlists captured in the page (sites that encrypt their playlist URLs)
+
+def chunk_routes(app, media):
+    """Disguised chunks like the real site: .html names, junk in front, Referer needed."""
+    async def chunk(request):
+        n = int(request.match_info["n"])
+        data = (media / "ts" / f"s{n}.ts").read_bytes()
+        return web.Response(body=b"<html><body>not a video</body></html>\n" + data, content_type="text/html")
+
+    async def scrambled(request):
+        n = int(request.match_info["n"])
+        data = bytearray((media / "ts" / f"s{n}.ts").read_bytes())
+        for i in range(len(data)):
+            data[i] ^= 0x5A  # the site's own "encryption"
+        return web.Response(body=bytes(data), content_type="text/html")
+
+    app.router.add_get(r"/chunks/{n:\d+}.html", chunk)
+    app.router.add_get(r"/scrambled/{n:\d+}.html", scrambled)
+
+
+def ts_playlist(media, prefix):
+    """The decrypted playlist text, as the player sees it, with chunk URLs."""
+    out, n = [], 0
+    for line in (media / "ts" / "media.m3u8").read_text().splitlines():
+        if line.endswith(".ts"):
+            out.append(f"{prefix}/{n}.html")
+            n += 1
+        else:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+async def setup_capture(media, **kw):
+    seen = []
+    app = source_app(media, seen)
+    chunk_routes(app, media)
+    src = TestServer(app)
+    await src.start_server()
+    tv = FakeTV()
+    relay = Relay(Config(token=TOKEN, public_base="http://relay.test", allow_private=True), renderer=tv)
+    client = TestClient(TestServer(relay.app()))
+    await client.start_server()
+    relay.cfg.self_base = f"http://127.0.0.1:{client.port}"
+    return src, client, tv, f"http://127.0.0.1:{src.port}", seen
+
+
+@run
+async def test_captured_playlist_with_disguised_chunks_plays(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        text = ts_playlist(media, origin + "/chunks")
+        r = await client.post("/api/play", headers=AUTH, json={"playlist": text, "headers": HDRS, "title": "Captured"})
+        assert r.status == 200, await r.text()
+        assert tv.calls[-1][0] == "play"
+        pl = await (await client.get(tv_path(tv))).text()
+        assert "chunks" not in pl and "seg/0.ts" in pl
+        body = await (await client.get(tv_path(tv).rsplit("/", 1)[0] + "/seg/0.ts")).read()
+        assert body[0] == 0x47 and body[188] == 0x47
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_captured_relative_playlist_uses_working_base(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        text = (media / "ts" / "media.m3u8").read_text()  # relative s0.ts, s1.ts...
+        bases = ["https://nothing.invalid/x/list.m3u8", origin + "/ts/media.m3u8"]
+        r = await client.post("/api/probe", headers=AUTH, json={"candidates": [
+            {"url": "captured", "playlist": text, "bases": bases, "headers": HDRS}]})
+        res = (await r.json())["results"][0]
+        assert res["kind"] == "hls" and res["base"] == bases[1] and res["index"] == 0
+        r = await client.post("/api/play", headers=AUTH, json={"playlist": text, "bases": bases, "headers": HDRS})
+        assert r.status == 200, await r.text()
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_captured_master_only_gives_clear_error(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\nhttps://worker.invalid/enc?d=abc\n"
+        r = await client.post("/api/play", headers=AUTH, json={"playlist": text, "headers": HDRS})
+        assert r.status == 422 and "master playlist" in (await r.json())["error"]
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_custom_encrypted_segments_fail_before_the_tv(media):
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        text = ts_playlist(media, origin + "/scrambled")
+        r = await client.post("/api/play", headers=AUTH, json={"playlist": text, "headers": HDRS})
+        assert r.status == 422
+        assert "cannot read the video segments" in (await r.json())["error"]
+        assert tv.calls == []
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_inline_data_key_is_served(media):
+    import base64
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        key = base64.b64encode((media / "enc" / "k.key").read_bytes()).decode()
+        text = (media / "enc" / "media.m3u8").read_text().replace("KEYURI", f"data:text/plain;base64,{key}")
+        r = await client.post("/api/play", headers=AUTH, json={
+            "playlist": text, "bases": [origin + "/file/enc/media.m3u8"], "headers": HDRS})
+        assert r.status == 200, await r.text()  # ffprobe decrypted it through the relay
+        pl = await (await client.get(tv_path(tv))).text()
+        assert 'URI="key/0.bin"' in pl
+        k = await (await client.get(tv_path(tv).rsplit("/", 1)[0] + "/key/0.bin")).read()
+        assert k == (media / "enc" / "k.key").read_bytes()
     finally:
         await client.close(); await src.close()

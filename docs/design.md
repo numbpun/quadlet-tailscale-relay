@@ -72,6 +72,28 @@ necessary for players that check headers.
 - The relay talks DLNA (SOAP AVTransport) to the TV directly. It does not use
   Home Assistant.
 
+## Sites that encrypt their playlists (added 2026-12-26)
+
+Some sites give the player an encrypted source (`{"enc":"..."}`), download the playlist as
+binary data, and decrypt it with their own page code. Segment files have disguised names
+(`.html`) on unrelated domains. A URL captured from network traffic is then useless.
+
+The fix uses one fact: every HLS player must parse the plain playlist text at the end.
+
+- `extension/hook.js` runs in the page (MAIN world, all frames, `document_start`). It wraps
+  `String.prototype` `indexOf`, `split`, `match`, `matchAll`, `replace` and `RegExp.prototype`
+  `exec`, `test`. When one of them gets a string that starts with `#EXTM3U`, it sends a copy
+  to the extension. It does not change any result.
+- The background worker stores the captured text. At send time it finds the headers that the
+  player used for the first segment, from a per-tab request log in memory.
+- The relay accepts `{playlist, bases, headers}`. It finds the base URL for relative paths by
+  testing the first segment. It removes junk in front of the TS data, as before.
+- Before the TV gets the stream, the relay runs `ffprobe` on its own output. If the segments
+  use the site's own encryption, the popup shows a clear error and the TV is not changed.
+
+Not solved yet: segments with custom encryption. The planned fallback is to capture the
+decrypted media from `SourceBuffer.appendBuffer` in the tab. That needs the tab to stay open.
+
 ## Safety rules
 
 1. The control API accepts commands only with the secret token.

@@ -96,3 +96,9 @@ def test_strip_fake_png_header():
     fake = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100 + ts
     assert hls.strip_fake_header(fake) == ts
     assert hls.strip_fake_header(ts) == ts
+
+
+def test_missing_target_duration_is_added():
+    reg = Reg()
+    out = hls.rewrite_media("#EXTM3U\n#EXTINF:4.2,\na.ts\n#EXTINF:6.5,\nb.ts\n#EXT-X-ENDLIST\n", "https://c.example.com/i.m3u8", reg)
+    assert out.splitlines()[:2] == ["#EXTM3U", "#EXT-X-TARGETDURATION:7"]

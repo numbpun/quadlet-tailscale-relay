@@ -14,13 +14,19 @@ async function api(path, body) {
   return data;
 }
 
+function forRelay(c) {
+  return c.kind === "hls-text"
+    ? { url: c.url, playlist: c.text, bases: c.bases, headers: c.headers || {} }
+    : { url: c.url, headers: c.headers || {} };
+}
+
 function describe(r) {
   if (r.error) return `error: ${r.error}`;
-  if (r.raw) return `${r.kind.toUpperCase()} (not checked yet)`;
+  if (r.raw) return r.kind === "hls-text" ? "HLS captured in the page (not checked yet)" : `${r.kind.toUpperCase()} (not checked yet)`;
   if (r.kind === "mp4") return r.size ? `MP4, ${(r.size / 1e6).toFixed(0)} MB` : "MP4";
   const d = r.live ? "live" : `${Math.round(r.duration / 60)} min`;
   const res = r.variant && r.variant.resolution ? `, ${r.variant.resolution}` : "";
-  return `HLS, ${d}${res}${r.fmp4 ? ", fMP4" : ""}`;
+  return `HLS${r.captured ? " captured in the page" : ""}, ${d}${res}${r.fmp4 ? ", fMP4" : ""}`;
 }
 
 // Pause and mute the page video so it does not play together with the TV.
@@ -28,12 +34,11 @@ function quietPage() {
   for (const v of document.querySelectorAll("video, audio")) { try { v.pause(); v.muted = true; } catch (e) {} }
 }
 
-async function send(url) {
-  const c = candidates.find((x) => x.url === url);
-  say("Sending to the TV...");
+async function send(c) {
+  say("Sending to the TV. The relay checks the video first...");
   $("send").disabled = true;
   try {
-    const res = await api("/api/play", { url, headers: c ? c.headers : {}, title: tab.title || "Send to TV" });
+    const res = await api("/api/play", { ...forRelay(c), title: tab.title || "Send to TV" });
     let note = "Playing on the TV.";
     if (res.probe && res.probe.separate_audio) note += " Note: this stream has separate audio, so the TV can have no sound.";
     say(note, "ok");
@@ -58,7 +63,7 @@ function render(results) {
     const b = document.createElement("button");
     b.textContent = "Send this";
     b.disabled = !!r.error;
-    b.addEventListener("click", () => send(r.url));
+    b.addEventListener("click", () => send(candidates[r.index]));
     li.append(meta, u, b);
     ol.append(li);
   }
@@ -68,13 +73,12 @@ async function sendBest() {
   say("Checking the streams...");
   $("send").disabled = true;
   try {
-    const { results } = await api("/api/probe", {
-      candidates: candidates.map((c) => ({ url: c.url, headers: c.headers })),
-    });
+    candidates = await loadCandidates();  // fresh headers from the request log
+    const { results } = await api("/api/probe", { candidates: candidates.map(forRelay) });
     render(results);
     const best = results.find((r) => !r.error);
     if (!best) { say("No stream can play. Open 'More streams' for the reasons.", "err"); $("more").open = true; return; }
-    await send(best.url);
+    await send(candidates[best.index]);
   } catch (e) {
     say(e.message, "err");
   } finally {
@@ -99,6 +103,10 @@ async function refresh() {
   }
 }
 
+function loadCandidates() {
+  return chrome.runtime.sendMessage({ type: "candidates", tabId: tab.id }).then((x) => x || []);
+}
+
 async function init() {
   cfg = await chrome.storage.local.get(["relay", "token"]);
   if (!cfg.relay || !cfg.token) {
@@ -107,11 +115,10 @@ async function init() {
     return;
   }
   [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const key = `tab:${tab.id}`;
-  candidates = (await chrome.storage.session.get(key))[key] || [];
+  candidates = await loadCandidates();
   $("count").textContent = candidates.length ? `${candidates.length} stream(s) found` : "no stream found yet - press play on the page";
   $("send").disabled = candidates.length === 0;
-  render(candidates.map((c) => ({ url: c.url, kind: c.kind, raw: true })));
+  render(candidates.map((c, index) => ({ url: c.url, kind: c.kind, raw: true, index })));
   $("send").addEventListener("click", sendBest);
   for (const a of ["pause", "resume", "stop"]) $(a).addEventListener("click", () => control(a));
   refresh();

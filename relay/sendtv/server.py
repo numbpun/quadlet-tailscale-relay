@@ -22,6 +22,8 @@ log = logging.getLogger("sendtv")
 
 FORWARD_HEADERS = ("referer", "origin", "user-agent", "cookie")
 PLAYLIST_LIMIT = 5 * 1024 * 1024
+# Captured playlists of long videos are large, and the popup sends all of them at once.
+MAX_BODY = 40 * 1024 * 1024
 SEGMENT_LIMIT = 64 * 1024 * 1024
 KEY_LIMIT = 4096
 HLS_MIME = "application/vnd.apple.mpegurl"
@@ -344,6 +346,10 @@ class Relay:
     async def _json(self, request: web.Request) -> dict:
         try:
             body = await request.json()
+        except web.HTTPRequestEntityTooLarge:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_BODY, actual_size=request.content_length or 0,
+                text=f"request too large (limit {MAX_BODY // (1024 * 1024)} MB)")
         except Exception:
             raise web.HTTPBadRequest(text="JSON body needed")
         if not isinstance(body, dict):
@@ -570,7 +576,7 @@ class Relay:
         return web.Response(text="ok")
 
     def app(self) -> web.Application:
-        app = web.Application(middlewares=[self.auth], client_max_size=1024 * 1024)
+        app = web.Application(middlewares=[self.auth], client_max_size=MAX_BODY)
         app.on_startup.append(self.on_startup)
         app.on_cleanup.append(self.on_cleanup)
         app.router.add_post("/api/probe", self.api_probe)

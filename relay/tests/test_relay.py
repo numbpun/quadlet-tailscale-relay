@@ -364,3 +364,18 @@ async def test_inline_data_key_is_served(media):
         assert k == (media / "enc" / "k.key").read_bytes()
     finally:
         await client.close(); await src.close()
+
+
+@run
+async def test_probe_accepts_large_captured_playlists(media):
+    """Three captured playlists of a long video are more than 1 MB together."""
+    src, client, tv, origin, _ = await setup(media)
+    try:
+        seg = "#EXTINF:4,\nhttps://cdn.example/" + "a" * 400 + ".html\n"
+        pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n" + seg * 900 + "#EXT-X-ENDLIST\n"
+        cands = [{"url": f"captured {i}", "playlist": pl} for i in range(3)]
+        r = await client.post("/api/probe", headers=AUTH, json={"candidates": cands})
+        assert r.status == 200, await r.text()
+        assert len((await r.json())["results"]) == 3
+    finally:
+        await client.close(); await src.close()

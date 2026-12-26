@@ -105,6 +105,7 @@ class Ref:
     encrypted: bool = False
     audio: tuple = ()  # for "mseg": audio Refs (kind "aseg") that start in this video segment
     audio_map: Optional[int] = None  # for "mseg": id of the audio init segment
+    duration: float = 0.0  # for "mseg": video duration; 0 means "to the end"
 
 
 class Unsupported(ValueError):
@@ -254,9 +255,12 @@ def rewrite_merged(
 ) -> str:
     """One TS playlist from a video playlist and a separate audio playlist.
 
-    Each output segment is one video segment plus the audio segments whose start
-    time falls inside it. The relay muxes them with ffmpeg (-copyts keeps the
-    original timestamps, so the TV syncs audio and video by PTS).
+    Each output segment is one video segment plus the audio segments that overlap
+    it, with one more on each side. The relay cuts that audio to the exact time
+    range of the video segment, so every output segment has audio and no audio
+    packet is sent twice. Audio and video chunk lengths often differ (4.004 s
+    video, 4.18 s audio); a "starts inside" rule left some segments with no
+    audio, and the TV stopped there.
     """
     vh, vsegs, vended = parse_media(vtext, vbase)
     _, asegs, aended = parse_media(atext, abase)
@@ -269,19 +273,21 @@ def rewrite_merged(
         a_start.append(t)
         t += a.duration
     out = ["#EXTM3U", *vh, f"#EXT-X-TARGETDURATION:{math.ceil(max(s.duration for s in vsegs))}"]
-    t, j = 0.0, 0
+    t = 0.0
     for i, v in enumerate(vsegs):
-        end = t + v.duration if i < len(vsegs) - 1 else math.inf
-        group = []
-        while j < len(asegs) and a_start[j] < end - 1e-6:
-            group.append(asegs[j])
-            j += 1
+        last = i == len(vsegs) - 1
+        end = math.inf if last else t + v.duration
+        idx = [k for k, a in enumerate(asegs) if a_start[k] < end and a_start[k] + a.duration > t]
+        if idx:
+            idx = list(range(max(idx[0] - 1, 0), min(idx[-1] + 2, len(asegs))))
+        group = [asegs[k] for k in idx]
         vmap = register(Ref("map", v.map[0], v.map[1])) if v.map else None
         amap = None
         if group and group[0].map:
             amap = register(Ref("map", group[0].map[0], group[0].map[1]))
         ref = Ref("mseg", v.url, v.byterange, map_id=vmap,
-                  audio=tuple(Ref("aseg", a.url, a.byterange) for a in group), audio_map=amap)
+                  audio=tuple(Ref("aseg", a.url, a.byterange) for a in group), audio_map=amap,
+                  duration=0.0 if last else v.duration)
         out.append(f"#EXTINF:{v.duration:.6f},")
         out.append(PATHS["mseg"].format(register(ref)))
         t += v.duration

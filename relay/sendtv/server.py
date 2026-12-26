@@ -147,11 +147,18 @@ class Session:
     audio_source: str = ""  # separate audio playlist URL (master with an AUDIO group)
     audio_text: Optional[str] = None  # separate audio playlist captured in the page
     audio_base: str = ""
+    order: list = field(default_factory=list)  # output segment ids in playlist order
+    order_pos: dict = field(default_factory=dict)
+    cache: dict = field(default_factory=dict)  # id -> asyncio.Task with the built bytes
 
     def register(self, ref: hls.Ref) -> int:
         if ref not in self.index:
-            self.index[ref] = len(self.refs)
+            n = len(self.refs)
+            self.index[ref] = n
             self.refs.append(ref)
+            if ref.kind in ("seg", "fseg", "mseg"):
+                self.order_pos[n] = len(self.order)
+                self.order.append(n)
         return self.index[ref]
 
     def ref(self, n: int, kind: str) -> hls.Ref:
@@ -357,29 +364,49 @@ async def remux_fmp4(ffmpeg: str, init: bytes, seg: bytes) -> bytes:
     return out
 
 
-async def merge_av(ffmpeg: str, video: bytes, audio: bytes) -> bytes:
-    """Mux one video chunk and its audio chunks into one MPEG-TS chunk (no re-encode)."""
+async def _run(args: list[str], what: str, timeout: float = 60) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise UpstreamError(f"{what} timed out", 500)
+    if proc.returncode != 0:
+        raise UpstreamError(f"{what} failed: {err.decode(errors='replace')[-200:]}", 500)
+    return out
+
+
+async def merge_av(ffmpeg: str, video: bytes, audio: bytes, duration: float = 0.0) -> bytes:
+    """Mux one video chunk with its audio into one MPEG-TS chunk (no re-encode).
+
+    The audio is cut to [video start, video start + duration) with the original
+    timestamps, so consecutive chunks join with no gap and no repeated audio.
+    duration 0 means "keep audio to the end" (last chunk).
+    """
     import tempfile
 
     with tempfile.TemporaryDirectory(prefix="sendtv-") as d:
-        vpath, apath = os.path.join(d, "v.bin"), os.path.join(d, "a.bin")
+        vpath, apath, cpath = (os.path.join(d, n) for n in ("v.bin", "a.bin", "a.ts"))
         with open(vpath, "wb") as f:
             f.write(video)
         with open(apath, "wb") as f:
             f.write(audio)
-        proc = await asyncio.create_subprocess_exec(
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-i", vpath, "-i", apath,
-            "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
-            "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise UpstreamError("audio and video merge timed out", 500)
-    if proc.returncode != 0 or not out:
-        raise UpstreamError(f"audio and video merge failed: {err.decode(errors='replace')[-200:]}", 500)
+        pts = await _run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                          "-of", "csv=p=0", vpath], "video timing")
+        times = [float(x) for x in pts.decode().split() if x.strip().replace(".", "", 1).isdigit()]
+        if not times:
+            raise UpstreamError("video chunk has no timestamps", 500)
+        t0 = min(times)
+        cut = ["-ss", f"{t0:.6f}"] + (["-to", f"{t0 + duration:.6f}"] if duration > 0 else [])
+        await _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-copyts", "-i", apath,
+                    "-map", "0:a:0", "-c", "copy", *cut, "-output_ts_offset", f"{t0:.6f}",
+                    "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", cpath], "audio cut")
+        out = await _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-i", vpath, "-i", cpath,
+                          "-map", "0:v:0", "-map", "1:a:0?", "-c", "copy",
+                          "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"], "audio and video merge")
+    if not out:
+        raise UpstreamError("audio and video merge gave no data", 500)
     return out
 
 
@@ -639,53 +666,74 @@ class Relay:
             raise web.HTTPBadGateway(text=str(e))
         return web.Response(text=text, content_type=HLS_MIME)
 
-    async def media_seg(self, request: web.Request) -> web.Response:
-        s = self._session(request)
-        ref = s.ref(int(request.match_info["n"]), "seg")
-        data = await self._get(ref, s, SEGMENT_LIMIT)
-        if not ref.encrypted:
-            data = hls.strip_fake_header(data)
-        return web.Response(body=data, content_type="video/mp2t")
+    # Output segments (seg, fseg, mseg) are built by _build(). The TV reads ahead
+    # slowly and some hosts take 10 s for one chunk, so the relay also builds the
+    # next PREFETCH segments in the background.
+    PREFETCH = 3
+    CACHE_MAX = 8
 
-    async def media_fseg(self, request: web.Request) -> web.Response:
-        s = self._session(request)
-        ref = s.ref(int(request.match_info["n"]), "fseg")
-        if ref.map_id not in s.maps:
-            s.maps[ref.map_id] = await self._get(s.refs[ref.map_id], s, SEGMENT_LIMIT)
-        seg = await self._get(ref, s, SEGMENT_LIMIT)
-        try:
-            data = await remux_fmp4(self.cfg.ffmpeg, s.maps[ref.map_id], seg)
-        except UpstreamError as e:
-            log.warning("%s", e)
-            raise web.HTTPInternalServerError(text=str(e))
-        return web.Response(body=data, content_type="video/mp2t")
-
-    async def media_mseg(self, request: web.Request) -> web.Response:
-        s = self._session(request)
-        ref = s.ref(int(request.match_info["n"]), "mseg")
-
-        async def init(mid):
-            if mid is None:
-                return b""
-            if mid not in s.maps:
-                s.maps[mid] = await self._get(s.refs[mid], s, SEGMENT_LIMIT)
-            return s.maps[mid]
-
-        vinit, ainit, vseg, *aparts = await asyncio.gather(
-            init(ref.map_id), init(ref.audio_map), self._get(ref, s, SEGMENT_LIMIT),
+    async def _build(self, s: Session, n: int) -> bytes:
+        ref = s.refs[n]
+        if ref.kind == "seg":
+            data = await self._get(ref, s, SEGMENT_LIMIT)
+            return data if ref.encrypted else hls.strip_fake_header(data)
+        vinit = await self._init(s, ref.map_id)
+        if ref.kind == "fseg":
+            return await remux_fmp4(self.cfg.ffmpeg, vinit, await self._get(ref, s, SEGMENT_LIMIT))
+        ainit, vseg, *aparts = await asyncio.gather(
+            self._init(s, ref.audio_map), self._get(ref, s, SEGMENT_LIMIT),
             *(self._get(a, s, SEGMENT_LIMIT) for a in ref.audio),
         )
         video = vinit + (vseg if ref.map_id is not None else hls.strip_fake_header(vseg))
+        if aparts:
+            return await merge_av(self.cfg.ffmpeg, video, ainit + b"".join(aparts), ref.duration)
+        if ref.map_id is not None:
+            return await remux_fmp4(self.cfg.ffmpeg, vinit, vseg)
+        return video
+
+    async def _init(self, s: Session, mid: Optional[int]) -> bytes:
+        if mid is None:
+            return b""
+        if mid not in s.maps:
+            s.maps[mid] = await self._get(s.refs[mid], s, SEGMENT_LIMIT)
+        return s.maps[mid]
+
+    def _start(self, s: Session, n: int) -> asyncio.Task:
+        task = s.cache.get(n)
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = asyncio.ensure_future(self._timed_build(s, n))
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # no "never retrieved" noise
+            s.cache[n] = task
+        return task
+
+    async def _timed_build(self, s: Session, n: int) -> bytes:
+        t = asyncio.get_running_loop().time()
+        data = await self._build(s, n)
+        took = asyncio.get_running_loop().time() - t
+        if took > 5:
+            log.info("segment %d took %.1f s to build", s.order_pos.get(n, -1), took)
+        return data
+
+    async def media_segment(self, request: web.Request) -> web.Response:
+        s = self._session(request)
+        kind = request.match_info["kind"]
+        n = int(request.match_info["n"])
+        s.ref(n, kind)  # 404 for a wrong id or kind
+        pos = s.order_pos.get(n, 0)
+        task = self._start(s, n)
+        for nxt in s.order[pos + 1 : pos + 1 + self.PREFETCH]:
+            self._start(s, nxt)
+        for old in [k for k in s.cache if s.order_pos.get(k, 0) < pos - 2]:
+            s.cache.pop(old)  # keep memory small
+        while len(s.cache) > self.CACHE_MAX:
+            s.cache.pop(next(iter(s.cache)))
         try:
-            if aparts:
-                data = await merge_av(self.cfg.ffmpeg, video, ainit + b"".join(aparts))
-            elif ref.map_id is not None:
-                data = await remux_fmp4(self.cfg.ffmpeg, vinit, vseg)
-            else:
-                data = video
-        except UpstreamError as e:
-            log.warning("%s", e)
-            raise web.HTTPInternalServerError(text=str(e))
+            data = await asyncio.shield(task)
+        except (UpstreamError, web.HTTPException) as e:
+            s.cache.pop(n, None)
+            msg = e.text if isinstance(e, web.HTTPException) else str(e)
+            log.warning("segment %d (%s) failed: %s", pos, kind, msg)
+            raise web.HTTPBadGateway(text=msg)
         return web.Response(body=data, content_type="video/mp2t")
 
     async def media_key(self, request: web.Request) -> web.Response:
@@ -698,11 +746,15 @@ class Relay:
         return web.Response(body=body, content_type="application/octet-stream")
 
     async def _get(self, ref: hls.Ref, s: Session, limit: int) -> bytes:
-        try:
-            data, _ = await self.up.get_bytes(ref.url, s.headers, limit, ref.byterange)
-            return data
-        except UpstreamError as e:
-            raise web.HTTPBadGateway(text=str(e))
+        for attempt in (1, 2):  # one retry: free hosts drop connections
+            try:
+                data, _ = await self.up.get_bytes(ref.url, s.headers, limit, ref.byterange)
+                return data
+            except UpstreamError as e:
+                if attempt == 2 or e.status == 404:
+                    raise web.HTTPBadGateway(text=str(e))
+                await asyncio.sleep(1)
+        raise AssertionError("unreachable")
 
     async def media_mp4(self, request: web.Request) -> web.StreamResponse:
         s = self._session(request)
@@ -744,9 +796,7 @@ class Relay:
         app.router.add_get("/api/status", self.api_status)
         app.router.add_get("/healthz", self.healthz)
         app.router.add_get("/s/{sid}/index.m3u8", self.media_playlist)
-        app.router.add_get(r"/s/{sid}/seg/{n:\d+}.ts", self.media_seg)
-        app.router.add_get(r"/s/{sid}/fseg/{n:\d+}.ts", self.media_fseg)
-        app.router.add_get(r"/s/{sid}/mseg/{n:\d+}.ts", self.media_mseg)
+        app.router.add_get(r"/s/{sid}/{kind:seg|fseg|mseg}/{n:\d+}.ts", self.media_segment)
         app.router.add_get(r"/s/{sid}/key/{n:\d+}.bin", self.media_key)
         app.router.add_get("/s/{sid}/video.mp4", self.media_mp4)
         return app

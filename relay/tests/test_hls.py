@@ -112,8 +112,11 @@ def test_merged_playlist_groups_audio_by_start_time():
     reg = Reg()
     out = hls.rewrite_merged(video, "https://v.example.com/p.m3u8", audio, "https://a.example.com/p.m3u8", reg)
     msegs = [r for r in reg.refs if r.kind == "mseg"]
-    # audio starts 0,3,6,9 -> video [0,4): 0,3  [4,8): 6  [8,end): 9
-    assert [[a.url.rsplit("/", 1)[1] for a in m.audio] for m in msegs] == [["0.html", "1.html"], ["2.html"], ["3.html"]]
+    # audio [0,3) [3,6) [6,9) [9,12); video [0,4) [4,8) [8,end)
+    # overlap plus one neighbour on each side, so the relay can cut exactly
+    assert [[a.url.rsplit("/", 1)[1] for a in m.audio] for m in msegs] == [
+        ["0.html", "1.html", "2.html"], ["0.html", "1.html", "2.html", "3.html"], ["1.html", "2.html", "3.html"]]
+    assert [m.duration for m in msegs] == [4.0, 4.0, 0.0]
     assert reg.refs[msegs[0].map_id].url == "https://v.example.com/v/init.mp4"
     assert reg.refs[msegs[0].audio_map].url == "https://a.example.com/a/init.mp4"
     assert out.count("mseg/") == 3 and "EXT-X-MAP" not in out and out.endswith("#EXT-X-ENDLIST\n")

@@ -289,6 +289,7 @@ async def setup_capture(media, **kw):
     client = TestClient(TestServer(relay.app()))
     await client.start_server()
     relay.cfg.self_base = f"http://127.0.0.1:{client.port}"
+    client.relay = relay
     return src, client, tv, f"http://127.0.0.1:{src.port}", seen
 
 
@@ -480,5 +481,52 @@ async def test_merged_chunks_join_into_one_clean_synced_stream(media, tmp_path):
         assert abs(float(st["video"]["start_time"]) - float(st["audio"]["start_time"])) < 0.1
         assert abs(float(st["video"]["duration"]) - float(st["audio"]["duration"])) < 0.3
         assert 11 <= float(st["video"]["duration"]) <= 13
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_misaligned_audio_every_chunk_has_audio_and_no_repeats(media, tmp_path):
+    """The real site: audio and video chunks differ in length. The TV stopped at a chunk with no audio."""
+    import subprocess as sp
+    src, client, tv, origin, _ = await setup_capture(media)
+    try:
+        r = await client.post("/api/play", headers=AUTH, json={
+            "playlist": captured(media, "sv", origin), "headers": HDRS,
+            "audio": {"playlist": captured(media, "sa6", origin), "headers": HDRS}})
+        assert r.status == 200, await r.text()
+        pl = await (await client.get(tv_path(tv))).text()
+        base = tv_path(tv).rsplit("/", 1)[0]
+        joined = b""
+        for sgm in [l for l in pl.splitlines() if l.startswith("mseg/")]:
+            assert await tracks_of(client, f"{base}/{sgm}") == ["audio", "video"], sgm
+            joined += await (await client.get(f"{base}/{sgm}")).read()
+        f = tmp_path / "all.ts"
+        f.write_bytes(joined)
+        pts = [float(x.strip(",")) for x in sp.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                                         "packet=pts_time", "-of", "csv=p=0", str(f)],
+                                        capture_output=True, text=True, check=True).stdout.split()]
+        assert all(b > a for a, b in zip(pts, pts[1:])), "audio packet repeated or out of order"
+        gaps = [b - a for a, b in zip(pts, pts[1:])]
+        assert max(gaps) < 0.05, f"audio gap {max(gaps):.3f} s"
+        assert 11.5 <= pts[-1] - pts[0] <= 12.5
+    finally:
+        await client.close(); await src.close()
+
+
+@run
+async def test_next_segments_are_prefetched(media):
+    src, client, tv, origin, seen = await setup_capture(media)
+    try:
+        r = await client.post("/api/play", headers=AUTH, json={"playlist": captured(media, "sv", origin), "headers": HDRS})
+        assert r.status == 200, await r.text()
+        pl = await (await client.get(tv_path(tv))).text()
+        base = tv_path(tv).rsplit("/", 1)[0]
+        first = [l for l in pl.splitlines() if l.startswith("fseg/")][0]
+        sess = client.relay.session
+        sess.cache.clear()
+        assert (await client.get(f"{base}/{first}")).status == 200
+        # the TV asked only for the first; the next ones are already being built
+        assert [sess.order_pos[k] for k in sess.cache] == [0, 1, 2]
     finally:
         await client.close(); await src.close()

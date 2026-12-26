@@ -38,9 +38,10 @@ def media(tmp_path_factory):
         "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
         "-hls_segment_filename", str(d / "fm" / "f%d.m4s"), str(d / "fm" / "media.m3u8"))
     # Separate video and audio playlists in fMP4, as the encrypted site uses.
-    for name, m in (("sv", "0:v"), ("sa", "0:a")):
+    # "sa6": audio chunks of 6 s against 4 s video chunks (they do not line up).
+    for name, m, secs in (("sv", "0:v", "4"), ("sa", "0:a", "4"), ("sa6", "0:a", "6")):
         (d / name).mkdir()
-        _ff("-i", str(src), "-map", m, "-c", "copy", "-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod",
+        _ff("-i", str(src), "-map", m, "-c", "copy", "-f", "hls", "-hls_time", secs, "-hls_playlist_type", "vod",
             "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
             "-hls_segment_filename", str(d / name / "p%d.m4s"), str(d / name / "media.m3u8"))
     (d / "enc").mkdir()

@@ -1,0 +1,102 @@
+# Send to TV: design
+
+Status: agreed with the owner on 2026-12-26 (grilling session). POC in progress.
+
+## Goal
+
+You find a video on a free streaming site with many ads. You click one button in
+Brave on the laptop. The video plays on the Samsung TV with no ads. The laptop is
+then free for work. No screen share, no HDMI, no AirPlay.
+
+## Scope
+
+- In scope: free streaming sites with embedded players (HLS `.m3u8`, sometimes MP4).
+- Out of scope: DRM services (Netflix, Disney+, Prime). The TV apps do that.
+- No new hardware.
+
+## Flow
+
+1. You open the page in **Brave on the Mac**, with Proton VPN and Shields on (as now),
+   and press play one time. The ad page runs only on the laptop. No page code runs on
+   the Halo or on the TV.
+2. A private **Brave extension** (Manifest V3, plain JavaScript, no build step) records
+   the stream requests (`.m3u8`, `.mp4`) of the tab and the headers they use
+   (`Referer`, `Origin`, `User-Agent`, `Cookie`). The icon shows a badge.
+3. You click **Send to TV**. The relay probes the candidates and ranks them (longest
+   video first, master playlist preferred). The best one is sent. A "more" list
+   lets you pick a different stream.
+4. The extension pauses and mutes the video in the laptop tab. You can close the tab.
+5. The **relay** on the Halo tells the TV's **built-in DLNA player** to play a URL on
+   the relay. The relay fetches the stream with the recorded headers and gives it to
+   the TV. It does not re-encode. It converts fMP4 HLS segments to MPEG-TS.
+6. You control playback from the extension popup (play, pause, stop).
+
+The TV video traffic does not use a VPN. The goal is no ads and seamless playback.
+
+## Facts from TV tests (2026-12-26, UN55TU8300, DLNA at `http://192.168.1.153:9197/dmr`)
+
+| Stream | Result |
+|---|---|
+| MP4 | plays |
+| MPEG-TS file | plays |
+| HLS with TS segments | plays |
+| HLS master playlist | plays |
+| HLS with AES-128 segment encryption | plays (TV fetches the key) |
+| HLS with fMP4 segments | stalls; player hangs until another stream is sent |
+| DLNA pause / play | works |
+| DLNA seek on HLS | refused |
+
+The TV sends no `Referer` and uses `User-Agent: samsung-agent/1.1`. Thus a relay is
+necessary for players that check headers.
+
+## Components
+
+### Brave extension (`extension/`)
+
+- `webRequest` observer (non-blocking, `extraHeaders`) records stream candidates per tab
+  in `chrome.storage.session`.
+- Popup: Send to TV, candidate list, play / pause / stop, status.
+- Options: relay URL (Tailscale address of the Halo) and token.
+- Loaded with "Load unpacked" in `brave://extensions`.
+
+### Relay (`relay/`)
+
+- Python 3.13, aiohttp. ffmpeg only for fMP4 to TS remux. Container image from
+  `relay/Containerfile` (base `python:3.13-slim`). Rootless podman on the Halo.
+- Control API (needs `Authorization: Bearer <token>`): `POST /api/probe`, `POST /api/play`,
+  `POST /api/pause`, `POST /api/resume`, `POST /api/stop`, `GET /api/status`.
+- Media URLs for the TV: `/s/<session-id>/...`. The session id is a 128-bit random value.
+  The TV cannot send a token, so the unguessable id protects these URLs. One session
+  at a time. A new play request deletes the old session.
+- The relay talks DLNA (SOAP AVTransport) to the TV directly. It does not use
+  Home Assistant.
+
+## Safety rules
+
+1. The control API accepts commands only with the secret token.
+2. The relay refuses private, loopback, link-local, CGNAT/Tailscale (`100.64.0.0/10`),
+   multicast and reserved addresses as video sources. It checks each redirect and
+   each DNS answer (a resolver filter stops DNS rebinding).
+3. The relay forwards only `Referer`, `Origin`, `User-Agent` and `Cookie`. It keeps them
+   in memory only and deletes them when the session stops.
+4. The relay runs in a rootless container with no host files, no secrets except its
+   token, and no Home Assistant access. Ports bind IPv4 only (LAN + Tailscale).
+
+## Sprints
+
+- **POC (sprint 1):** extension detect and send; relay with headers, HLS and MP4,
+  fMP4 to TS; play, pause, stop; safety rules.
+- **Sprint 2:** seek through the relay (playlist that starts at a time; ±30 s and
+  go to time), phone remote page, TV wake through Home Assistant (reuse the
+  home-ecosystem wake path, outside the relay container), clear errors.
+- **Sprint 3:** subtitles (probably burned in with the Halo GPU), removal of ad clips
+  inside the HLS stream (`#EXT-X-DISCONTINUITY` blocks), Proton WireGuard tunnel for the
+  relay if streams fail with 403 because they are tied to the laptop VPN IP.
+
+## Open facts to check
+
+- TV remote pause and seek during DLNA playback.
+- Tailscale on the Mac while Proton VPN is on.
+- Sprint 3: Proton free plan manual WireGuard configs.
+- HLS variants with separate audio renditions (`#EXT-X-MEDIA TYPE=AUDIO`): the POC plays
+  only the video variant. Check how often real sites use them.

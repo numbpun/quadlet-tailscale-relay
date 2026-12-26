@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Send to TV",
+  "version": "0.1.0",
+  "description": "Find the video stream on this page and play it on the TV through the home relay.",
+  "permissions": ["webRequest", "storage", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Send to TV" },
+  "options_page": "options.html"
+}

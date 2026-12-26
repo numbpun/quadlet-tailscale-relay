@@ -1,0 +1,27 @@
+# Quadlet unit for the Send to TV relay (rootless podman, user service).
+# install.sh copies it to ~/.config/containers/systemd/ and fills the values.
+[Unit]
+Description=Send to TV relay
+After=network-online.target
+
+[Container]
+Image=localhost/sendtv-relay:latest
+ContainerName=sendtv-relay
+# IPv4 only: LAN (for the TV) and Tailscale (for the laptop). Not public IPv6.
+Network=pasta:-4
+PublishPort=0.0.0.0:@HOST_PORT@:8765
+Secret=sendtv-token
+Environment=RELAY_TOKEN_FILE=/run/secrets/sendtv-token
+Environment=RELAY_PUBLIC_BASE=@PUBLIC_BASE@
+Environment=TV_CONTROL_URL=@TV_CONTROL_URL@
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+User=10001
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

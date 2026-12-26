@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header><strong>Send to TV</strong> <span id="count" class="muted"></span></header>
+  <div id="setup" hidden>Set the relay address and token first. <a href="#" id="openOptions">Open settings</a></div>
+  <main id="main">
+    <button id="send" class="primary" disabled>Send to TV</button>
+    <div id="msg" role="status"></div>
+    <div class="controls">
+      <button id="pause">Pause</button>
+      <button id="resume">Play</button>
+      <button id="stop">Stop</button>
+    </div>
+    <div id="tv" class="muted"></div>
+    <details id="more">
+      <summary>More streams</summary>
+      <ol id="list"></ol>
+    </details>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

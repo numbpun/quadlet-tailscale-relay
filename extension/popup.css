@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; --accent: #2563eb; --muted: #6b7280; --border: #d1d5db; --err: #b91c1c; --ok: #15803d; }
+@media (prefers-color-scheme: dark) { :root { --muted: #9ca3af; --border: #374151; --err: #f87171; --ok: #4ade80; } }
+body { font: 13px/1.4 system-ui, sans-serif; width: 320px; margin: 0; padding: 12px; }
+header { margin-bottom: 8px; }
+button { font: inherit; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: transparent; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.primary { width: 100%; padding: 10px; background: var(--accent); color: #fff; border: 0; font-weight: 600; }
+.controls { display: flex; gap: 6px; margin: 10px 0 6px; }
+.controls button { flex: 1; }
+.muted { color: var(--muted); }
+#msg { min-height: 1.4em; margin-top: 8px; }
+#msg.err { color: var(--err); } #msg.ok { color: var(--ok); }
+ol { padding-left: 18px; margin: 6px 0 0; }
+li { margin-bottom: 6px; word-break: break-all; }
+li .meta { color: var(--muted); }
+li button { padding: 2px 8px; margin-top: 2px; }

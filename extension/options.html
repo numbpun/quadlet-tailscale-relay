@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Send to TV settings</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 520px; margin: 24px auto; padding: 0 16px; }
+  label { display: block; margin-top: 14px; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; font: inherit; }
+  button { margin-top: 16px; padding: 8px 14px; font: inherit; }
+  #msg { margin-top: 10px; }
+</style></head>
+<body>
+  <h1>Send to TV settings</h1>
+  <label for="relay">Relay address</label>
+  <input id="relay" placeholder="http://100.x.y.z:8765">
+  <label for="token">Relay token</label>
+  <input id="token" type="password" autocomplete="off">
+  <button id="save">Save and test</button>
+  <div id="msg"></div>
+  <script src="options.js"></script>
+</body>
+</html>

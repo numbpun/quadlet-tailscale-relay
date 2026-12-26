@@ -1,6 +1,7 @@
 # Send to TV: design
 
-Status: agreed with the owner on 2026-12-26 (grilling session). POC in progress.
+Status: agreed with the owner on 2026-12-26 (grilling session). POC built; relay live on the Halo
+(host port 8780, IPv4 only). Extension not yet tested in Brave on the Mac.
 
 ## Goal
 
@@ -93,10 +94,20 @@ necessary for players that check headers.
   inside the HLS stream (`#EXT-X-DISCONTINUITY` blocks), Proton WireGuard tunnel for the
   relay if streams fail with 403 because they are tied to the laptop VPN IP.
 
+## POC live results (2026-12-26)
+
+- Public HLS (TS, master with 1080p variant) played on the TV through the relay.
+- Pause, play and stop through the relay API worked. A request with no token got 401.
+- Local fMP4 HLS, remuxed to TS by the relay, played on the TV (it stalls when sent direct).
+- Port 8765 is used by `jarvis-google-adapter`, so the relay uses host port 8780.
+- pasta binds IPv6 too unless the container uses `Network=pasta:-4`.
+
 ## Open facts to check
 
 - TV remote pause and seek during DLNA playback.
 - Tailscale on the Mac while Proton VPN is on.
+- The extension on real sites: Brave Shields, players in iframes, and the stream ranking.
+- A fixed LAN address for the Halo and the TV (DHCP reservation). The relay config uses both.
 - Sprint 3: Proton free plan manual WireGuard configs.
 - HLS variants with separate audio renditions (`#EXT-X-MEDIA TYPE=AUDIO`): the POC plays
   only the video variant. Check how often real sites use them.

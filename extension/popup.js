@@ -1,0 +1,121 @@
+const $ = (id) => document.getElementById(id);
+let cfg = {}, tab = null, candidates = [];
+
+function say(text, cls = "") { $("msg").textContent = text; $("msg").className = cls; }
+
+async function api(path, body) {
+  const r = await fetch(`${cfg.relay}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `relay answered HTTP ${r.status}`);
+  return data;
+}
+
+function describe(r) {
+  if (r.error) return `error: ${r.error}`;
+  if (r.raw) return `${r.kind.toUpperCase()} (not checked yet)`;
+  if (r.kind === "mp4") return r.size ? `MP4, ${(r.size / 1e6).toFixed(0)} MB` : "MP4";
+  const d = r.live ? "live" : `${Math.round(r.duration / 60)} min`;
+  const res = r.variant && r.variant.resolution ? `, ${r.variant.resolution}` : "";
+  return `HLS, ${d}${res}${r.fmp4 ? ", fMP4" : ""}`;
+}
+
+// Pause and mute the page video so it does not play together with the TV.
+function quietPage() {
+  for (const v of document.querySelectorAll("video, audio")) { try { v.pause(); v.muted = true; } catch (e) {} }
+}
+
+async function send(url) {
+  const c = candidates.find((x) => x.url === url);
+  say("Sending to the TV...");
+  $("send").disabled = true;
+  try {
+    const res = await api("/api/play", { url, headers: c ? c.headers : {}, title: tab.title || "Send to TV" });
+    let note = "Playing on the TV.";
+    if (res.probe && res.probe.separate_audio) note += " Note: this stream has separate audio, so the TV can have no sound.";
+    say(note, "ok");
+    chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: quietPage }).catch(() => {});
+  } catch (e) {
+    say(e.message, "err");
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+function render(results) {
+  const ol = $("list");
+  ol.textContent = "";
+  for (const r of results) {
+    const li = document.createElement("li");
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = describe(r);
+    const u = document.createElement("div");
+    u.textContent = r.url.length > 90 ? r.url.slice(0, 90) + "..." : r.url;
+    const b = document.createElement("button");
+    b.textContent = "Send this";
+    b.disabled = !!r.error;
+    b.addEventListener("click", () => send(r.url));
+    li.append(meta, u, b);
+    ol.append(li);
+  }
+}
+
+async function sendBest() {
+  say("Checking the streams...");
+  $("send").disabled = true;
+  try {
+    const { results } = await api("/api/probe", {
+      candidates: candidates.map((c) => ({ url: c.url, headers: c.headers })),
+    });
+    render(results);
+    const best = results.find((r) => !r.error);
+    if (!best) { say("No stream can play. Open 'More streams' for the reasons.", "err"); $("more").open = true; return; }
+    await send(best.url);
+  } catch (e) {
+    say(e.message, "err");
+  } finally {
+    $("send").disabled = candidates.length === 0;
+  }
+}
+
+async function control(action) {
+  try { await api(`/api/${action}`, {}); say(""); refresh(); } catch (e) { say(e.message, "err"); }
+}
+
+async function refresh() {
+  try {
+    const s = await api("/api/status");
+    const t = s.tv || {};
+    if (t.error) { $("tv").textContent = "TV: no answer (is it on?)"; return; }
+    const pos = (x) => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
+    const title = s.session ? s.session.title : "nothing from the relay";
+    $("tv").textContent = `TV: ${t.state || "?"} ${t.duration ? pos(t.position) + " / " + pos(t.duration) : ""} - ${title}`;
+  } catch (e) {
+    $("tv").textContent = `Relay: ${e.message}`;
+  }
+}
+
+async function init() {
+  cfg = await chrome.storage.local.get(["relay", "token"]);
+  if (!cfg.relay || !cfg.token) {
+    $("setup").hidden = false; $("main").hidden = true;
+    $("openOptions").addEventListener("click", () => chrome.runtime.openOptionsPage());
+    return;
+  }
+  [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const key = `tab:${tab.id}`;
+  candidates = (await chrome.storage.session.get(key))[key] || [];
+  $("count").textContent = candidates.length ? `${candidates.length} stream(s) found` : "no stream found yet - press play on the page";
+  $("send").disabled = candidates.length === 0;
+  render(candidates.map((c) => ({ url: c.url, kind: c.kind, raw: true })));
+  $("send").addEventListener("click", sendBest);
+  for (const a of ["pause", "resume", "stop"]) $(a).addEventListener("click", () => control(a));
+  refresh();
+  setInterval(refresh, 3000);
+}
+
+init();
